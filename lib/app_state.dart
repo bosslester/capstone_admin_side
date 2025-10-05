@@ -1,10 +1,28 @@
-import 'package:flutter/material.dart';
+import 'dart:async';
+import 'package:flutter/foundation.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 
 enum Role { worker, homeowner }
 
 String roleLabel(Role r) => r == Role.worker ? 'Worker' : 'Homeowner';
 
+Role _roleFromStr(String? s) {
+  switch ((s ?? '').toLowerCase()) {
+    case 'worker':
+    case 'skilled':
+      return Role.worker;
+    case 'homeowner':
+    default:
+      return Role.homeowner;
+  }
+}
+
+String _roleToStr(Role r) => r == Role.worker ? 'worker' : 'homeowner';
+
 class Person {
+  // 🔹 Keep your shape; add optional id for Firestore doc id (uid)
+  String? id;
   String firstName;
   String lastName;
   String username;
@@ -14,6 +32,7 @@ class Person {
   bool approved;
 
   Person({
+    this.id,
     required this.firstName,
     required this.lastName,
     required this.username,
@@ -24,6 +43,31 @@ class Person {
   });
 
   String get fullName => '$firstName $lastName';
+
+  factory Person.fromMap(Map<String, dynamic> m, {String? id}) {
+    return Person(
+      id: id,
+      firstName: (m['firstName'] ?? '').toString(),
+      lastName: (m['lastName'] ?? '').toString(),
+      username: (m['username'] ?? '').toString(),
+      email: (m['email'] ?? '').toString(),
+      phone: (m['phone'] ?? '').toString(),
+      role: _roleFromStr(m['role']?.toString()),
+      approved: (m['approved'] ?? false) == true,
+    );
+  }
+
+  Map<String, dynamic> toMap() {
+    return {
+      'firstName': firstName,
+      'lastName': lastName,
+      'username': username,
+      'email': email,
+      'phone': phone,
+      'role': _roleToStr(role),
+      'approved': approved,
+    };
+  }
 }
 
 class ReportItem {
@@ -32,6 +76,18 @@ class ReportItem {
   final DateTime createdAt;
 
   ReportItem(this.title, this.details, this.createdAt);
+
+  factory ReportItem.fromMap(Map<String, dynamic> m) => ReportItem(
+        (m['title'] ?? '').toString(),
+        (m['details'] ?? '').toString(),
+        ((m['createdAt'] as Timestamp?)?.toDate()) ?? DateTime.now(),
+      );
+
+  Map<String, dynamic> toMap() => {
+        'title': title,
+        'details': details,
+        'createdAt': Timestamp.fromDate(createdAt),
+      };
 }
 
 class AdminProfile {
@@ -44,78 +100,25 @@ class AdminProfile {
 }
 
 class AppState extends ChangeNotifier {
+  AppState() {
+    _bindAuth();
+    _bindCollections();
+  }
+
   final AdminProfile admin = AdminProfile();
 
-  bool isLoggedIn = false;
+  // 🔒 Firebase handles session; keep this for your UI checks
+  bool get isLoggedIn => FirebaseAuth.instance.currentUser != null;
 
-  // Mock seed data
-  final List<Person> _workers = [
-    Person(
-      firstName: 'Loren',
-      lastName: 'Syson',
-      username: 'lsyson',
-      email: 'ls@ex.com',
-      phone: '0912000111',
-      role: Role.worker,
-      approved: true,
-    ),
-    Person(
-      firstName: 'Maria',
-      lastName: 'Klein',
-      username: 'mklein',
-      email: 'mk@ex.com',
-      phone: '0912000222',
-      role: Role.worker,
-      approved: true,
-    ),
-  ];
+  // In case your main shows a splash until listeners are ready
+  bool _ready = false;
+  bool get isReady => _ready;
 
-  final List<Person> _homeowners = [
-    Person(
-      firstName: 'James',
-      lastName: 'Young',
-      username: 'jyoung',
-      email: 'jy@ex.com',
-      phone: '0912333444',
-      role: Role.homeowner,
-      approved: true,
-    ),
-    Person(
-      firstName: 'Ava',
-      lastName: 'Lopez',
-      username: 'alopez',
-      email: 'al@ex.com',
-      phone: '0912555666',
-      role: Role.homeowner,
-      approved: true,
-    ),
-  ];
-
-  final List<Person> _pending = [
-    Person(
-      firstName: 'Lauren',
-      lastName: 'Byrne',
-      username: 'lbyrne',
-      email: 'lb@ex.com',
-      phone: '0912777888',
-      role: Role.worker,
-      approved: false,
-    ),
-    Person(
-      firstName: 'Ethan',
-      lastName: 'Park',
-      username: 'epark',
-      email: 'ep@ex.com',
-      phone: '0912999000',
-      role: Role.homeowner,
-      approved: false,
-    ),
-  ];
-
-  final List<ReportItem> _reports = [
-    // Example:
-    // ReportItem('Leaky faucet', 'Reported by Homeowner: James Young', DateTime.now().subtract(const Duration(hours: 5))),
-  ];
+  // Data stores kept compatible with your UI
+  final List<Person> _workers = [];
+  final List<Person> _homeowners = [];
+  final List<Person> _pending = [];
+  final List<ReportItem> _reports = [];
 
   List<Person> get workers => List.unmodifiable(_workers);
   List<Person> get homeowners => List.unmodifiable(_homeowners);
@@ -125,52 +128,137 @@ class AppState extends ChangeNotifier {
   int get totalWorkers => _workers.length;
   int get totalHomeowners => _homeowners.length;
 
-  bool login(String email, String password) {
-    // super simple: fixed admin/pass
-    if (email.trim() == 'admin@fixit.com' && password == 'admin123') {
-      isLoggedIn = true;
+  // Subscriptions
+  StreamSubscription<User?>? _authSub;
+  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _workersSub;
+  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _homeownersSub;
+  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _pendingSub;
+  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _reportsSub;
+
+  final _db = FirebaseFirestore.instance;
+  final _auth = FirebaseAuth.instance;
+
+  void _bindAuth() {
+    _authSub = _auth.authStateChanges().listen((_) {
+      // When auth changes, we’re already listening to collections globally.
+      // Just notify and mark ready on first event.
+      _ready = true;
+      notifyListeners();
+    });
+  }
+
+  void _bindCollections() {
+    // Workers (approved == true, role == worker|skilled)
+    _workersSub = _db
+        .collection('user')
+        .where('approved', isEqualTo: true)
+        .where('role', whereIn: ['worker', 'skilled'])
+        .snapshots()
+        .listen((snap) {
+      _workers
+        ..clear()
+        ..addAll(snap.docs.map((d) => Person.fromMap(d.data(), id: d.id)));
+      notifyListeners();
+    });
+
+    // Homeowners (approved == true, role == homeowner)
+    _homeownersSub = _db
+        .collection('user')
+        .where('approved', isEqualTo: true)
+        .where('role', isEqualTo: 'homeowner')
+        .snapshots()
+        .listen((snap) {
+          _homeowners
+            ..clear()
+            ..addAll(snap.docs.map((d) => Person.fromMap(d.data(), id: d.id)));
+          notifyListeners();
+        });
+
+    // Pending (approved == false)
+    _pendingSub = _db
+        .collection('user')
+        .where('approved', isEqualTo: false)
+        .snapshots()
+        .listen((snap) {
+          _pending
+            ..clear()
+            ..addAll(snap.docs.map((d) => Person.fromMap(d.data(), id: d.id)));
+          notifyListeners();
+        });
+
+    // Optional: reports list for admin dashboard
+    _reportsSub = _db
+        .collection('reports')
+        .orderBy('createdAt', descending: true)
+        .snapshots()
+        .listen((snap) {
+          _reports
+            ..clear()
+            ..addAll(snap.docs.map((d) => ReportItem.fromMap(d.data())));
+          notifyListeners();
+        });
+  }
+
+  // ---------- AUTH ----------
+  Future<bool> login(String email, String password) async {
+    try {
+      await _auth.signInWithEmailAndPassword(email: email.trim(), password: password);
       notifyListeners();
       return true;
+    } catch (_) {
+      return false;
     }
-    return false;
   }
 
-  void logout() {
-    isLoggedIn = false;
+  Future<void> logout() async {
+    await _auth.signOut();
     notifyListeners();
   }
 
-  void addSignup(Person p) {
-    _pending.add(p);
-    notifyListeners();
+  // ---------- ADMIN ACTIONS ----------
+  // Approve: flip approved=true, and create/update a public mirror doc
+  Future<void> approve(Person p) async {
+    if (p.id == null) return;
+    final uid = p.id!;
+    await _db.collection('user').doc(uid).set({'approved': true}, SetOptions(merge: true));
+
+    // Create/update public mirror depending on role
+    final pub = (p.role == Role.worker) ? 'sw_public' : 'ho_public';
+    await _db.collection(pub).doc(uid).set({
+      'uid': uid,
+      'name': '${p.firstName} ${p.lastName}'.trim(),
+      'username': p.username,
+      'email': p.email,
+      'phone': p.phone,
+      'updatedAt': FieldValue.serverTimestamp(),
+    }, SetOptions(merge: true));
+    // Local list will auto-update via snapshot listener
   }
 
-  void approve(Person p) {
-    p.approved = true;
-    _pending.remove(p);
-    if (p.role == Role.worker) {
-      _workers.add(p);
-    } else {
-      _homeowners.add(p);
-    }
-    notifyListeners();
+  // Reject: just delete the user doc (or mark a flag if you prefer)
+  Future<void> reject(Person p) async {
+    if (p.id == null) return;
+    await _db.collection('user').doc(p.id).delete();
+    // Mirrors (if any) cleaned up defensively
+    await _db.collection('sw_public').doc(p.id).delete().catchError((_) {});
+    await _db.collection('ho_public').doc(p.id).delete().catchError((_) {});
   }
 
-  void reject(Person p) {
-    _pending.remove(p);
-    notifyListeners();
+  // Delete: remove worker user + mirror
+  Future<void> deleteWorker(Person p) async {
+    if (p.id == null) return;
+    await _db.collection('user').doc(p.id).delete();
+    await _db.collection('sw_public').doc(p.id).delete().catchError((_) {});
   }
 
-  void deleteWorker(Person p) {
-    _workers.remove(p);
-    notifyListeners();
+  // Delete: remove homeowner user + mirror
+  Future<void> deleteHomeowner(Person p) async {
+    if (p.id == null) return;
+    await _db.collection('user').doc(p.id).delete();
+    await _db.collection('ho_public').doc(p.id).delete().catchError((_) {});
   }
 
-  void deleteHomeowner(Person p) {
-    _homeowners.remove(p);
-    notifyListeners();
-  }
-
+  // Update admin profile (local only unless you want to persist it)
   void updateAdmin({
     required String first,
     required String last,
@@ -187,6 +275,21 @@ class AppState extends ChangeNotifier {
     admin.phone = phone;
     notifyListeners();
   }
+
+  // ---------- CLEANUP ----------
+  @override
+  void dispose() {
+    _authSub?.cancel();
+    _workersSub?.cancel();
+    _homeownersSub?.cancel();
+    _pendingSub?.cancel();
+    _reportsSub?.cancel();
+    super.dispose();
+  }
+
+  void start() {}
 }
 
+// Keep your singleton as before
 final appState = AppState();
+

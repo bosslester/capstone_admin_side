@@ -1,0 +1,400 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // -------- Helpers --------
+    function signedIn()     { return request.auth != null; }
+    function uid()          { return request.auth.uid; }
+    function isOwner(u)     { return signedIn() && uid() == u; }
+    function userDoc(u)     { return get(/databases/$(database)/documents/user/$(u)); }
+
+    // Admin = has /admins/{uid} doc
+    function isAdmin() {
+      return signedIn() && exists(/databases/$(database)/documents/admins/$(uid()));
+    }
+
+    function isPhPhone(p) { return p is string && p.matches('^\\+639\\d{9}$'); }
+    function isHttpsUrl(s) { return s is string && s.matches('^https://'); }
+
+    // Only allow public Supabase "Images" bucket URLs
+    function isSupabasePublicImagesUrl(s) {
+      return s is string
+        && s.matches('^https://[a-z0-9-]+\\.supabase\\.co/storage/v1/object/public/Images/[^\\s]+$');
+    }
+
+    // ---------- USERS ----------
+    match /user/{u} {
+      allow create: if isOwner(u);
+      // Keep user doc private to owner (use ho_public/sw_public for public lookups)
+      allow read, update, delete: if isOwner(u);
+
+      // HOMEOWNER profile subcollection: allow others to READ the single profile doc
+      match /ho/{docId} {
+        // any signed-in user can read (covers get & list)
+        allow read: if signedIn();
+
+        // only the owner can write their own profile
+        allow create, update: if isOwner(u)
+          && docId == 'profile'
+          && request.resource.data.diff(resource.data).changedKeys().hasOnly([
+            'phone','phoneVerified','phoneVerifiedAt',
+            'street','barangay','city','province','zip','addressLine',
+            'createdAt','updatedAt'
+          ])
+          && (!('phone' in request.resource.data) || isPhPhone(request.resource.data.phone))
+          && (!('phoneVerified' in request.resource.data) || request.resource.data.phoneVerified is bool)
+          && (!('phoneVerifiedAt' in request.resource.data) || request.resource.data.phoneVerifiedAt is timestamp)
+          && (!('street' in request.resource.data) || request.resource.data.street is string)
+          && (!('barangay' in request.resource.data) || request.resource.data.barangay is string)
+          && (!('city' in request.resource.data) || request.resource.data.city is string)
+          && (!('province' in request.resource.data) || request.resource.data.province is string)
+          && (!('zip' in request.resource.data) || request.resource.data.zip is string)
+          && (!('addressLine' in request.resource.data) || request.resource.data.addressLine is string)
+          && (!('createdAt' in request.resource.data) || request.resource.data.createdAt is timestamp)
+          && (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is timestamp);
+
+        allow delete: if isOwner(u) && docId == 'profile';
+      }
+
+      // Skilled worker profile (public read)
+      match /sw/profile {
+        allow read: if true;
+        allow create, update: if isOwner(u)
+          && request.resource.data.diff(resource.data).changedKeys().hasOnly([
+            'phone','phoneVerified','phoneVerifiedAt',
+            'displayName','photoUrl',
+            'online','lat','lng',
+            'name','address','rating',
+            'lastJobsSeenAt',
+            'createdAt','updatedAt'
+          ])
+          && (!('phone' in request.resource.data) || isPhPhone(request.resource.data.phone))
+          && (!('phoneVerified' in request.resource.data) || request.resource.data.phoneVerified is bool)
+          && (!('phoneVerifiedAt' in request.resource.data) || request.resource.data.phoneVerifiedAt is timestamp)
+          && (!('displayName' in request.resource.data) || request.resource.data.displayName is string)
+          //  allow if unchanged, enforce Supabase only when changed
+          && (!('photoUrl' in request.resource.data)
+              || request.resource.data.photoUrl == resource.data.photoUrl
+              || isSupabasePublicImagesUrl(request.resource.data.photoUrl))
+          && (!('online' in request.resource.data) || request.resource.data.online is bool)
+          && (!('lat' in request.resource.data) || request.resource.data.lat is number)
+          && (!('lng' in request.resource.data) || request.resource.data.lng is number)
+          && (!('name' in request.resource.data) || request.resource.data.name is string)
+          && (!('address' in request.resource.data) || request.resource.data.address is string)
+          && (!('rating' in request.resource.data) || request.resource.data.rating is number)
+          && (!('lastJobsSeenAt' in request.resource.data) || request.resource.data.lastJobsSeenAt is timestamp)
+          && (!('createdAt' in request.resource.data) || request.resource.data.createdAt is timestamp)
+          && (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is timestamp);
+      }
+
+      // Skilled worker professional (ID image url via Supabase Images)
+      match /sw/professional {
+        allow read: if true;
+        allow create, update: if isOwner(u)
+          && request.resource.data.keys().hasOnly([
+            'skills','experienceYears','bio','idImageUrl','createdAt','updatedAt'
+          ])
+          && (request.resource.data.skills is list)
+          && (request.resource.data.experienceYears is int)
+          && (request.resource.data.experienceYears >= 0)
+          && (!('bio' in request.resource.data) || request.resource.data.bio is string)
+          && (!('idImageUrl' in request.resource.data) || isSupabasePublicImagesUrl(request.resource.data.idImageUrl))
+          && (!('createdAt' in request.resource.data) || request.resource.data.createdAt is timestamp)
+          && (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is timestamp);
+      }
+
+      // OTP docs
+      match /ho/otp {
+        allow read: if false;
+        allow create, update: if isOwner(u)
+          && request.resource.data.keys().hasOnly([
+            'phone','attempts','ttlSeconds','lastSentAt','createdAt'
+          ])
+          && isPhPhone(request.resource.data.phone)
+          && (request.resource.data.attempts is int)
+          && (request.resource.data.ttlSeconds is int)
+          && (request.resource.data.lastSentAt is timestamp)
+          && (request.resource.data.createdAt is timestamp);
+        allow delete: if isOwner(u);
+      }
+
+      match /sw/otp {
+        allow read: if false;
+        allow create, update: if isOwner(u)
+          && request.resource.data.keys().hasOnly([
+            'phone','attempts','ttlSeconds','lastSentAt','createdAt'
+          ])
+          && isPhPhone(request.resource.data.phone)
+          && (request.resource.data.attempts is int)
+          && (request.resource.data.ttlSeconds is int)
+          && (request.resource.data.lastSentAt is timestamp)
+          && (request.resource.data.createdAt is timestamp);
+        allow delete: if isOwner(u);
+      }
+
+      //  NEW: SW gallery (owner-only)
+      match /sw_gallery/{docId} {
+        allow read: if isOwner(u);
+        allow create: if isOwner(u)
+          && request.resource.data.keys().hasOnly(['url','createdAt'])
+          && (request.resource.data.url is string)
+          && (request.resource.data.createdAt is timestamp);
+        allow delete: if isOwner(u);
+      }
+
+      //  NEW: SW credentials (owner-only)
+      match /sw_credentials/{docId} {
+        allow read: if isOwner(u);
+        allow create: if isOwner(u)
+          && request.resource.data.keys().hasOnly(['url','createdAt'])
+          && (request.resource.data.url is string)
+          && (request.resource.data.createdAt is timestamp);
+        allow delete: if isOwner(u);
+      }
+    }
+
+    // ---------- ADMINS ----------
+    match /admins/{u} {
+      allow create: if signedIn()
+        && uid() == u
+        && !exists(/databases/$(database)/documents/admins/$(u))
+        && request.resource.data.keys().hasOnly(['email','createdAt'])
+        && request.resource.data.email == request.auth.token.email
+        && (request.resource.data.createdAt is timestamp);
+
+      allow get: if signedIn() && uid() == u;
+      allow list: if false;
+      allow update, delete: if false;
+    }
+
+    // ---------- PUBLIC PROFILES (mirrors for lookup) ----------
+    match /sw_public/{u} {
+      allow read: if true;
+
+      // owner can create/update their card; enforce public Images URL if present
+      allow create, update: if isOwner(u)
+        && (!('photoUrl' in request.resource.data)
+            || isSupabasePublicImagesUrl(request.resource.data.photoUrl));
+
+      // aggregate updates (ratings) by controlled client/backend
+      allow update: if signedIn()
+        && request.resource.data.diff(resource.data).changedKeys().hasOnly([
+          'ratingsCount','ratingsAvg','updatedAt'
+        ]);
+
+      allow delete: if isOwner(u);
+    }
+
+    match /ho_public/{u} {
+      allow read: if true;
+
+      allow create, update, delete: if isOwner(u)
+        && (!('photoUrl' in request.resource.data)
+            || isSupabasePublicImagesUrl(request.resource.data.photoUrl));
+    }
+
+    // ---------- JOBS ----------
+    match /jobs/{jobId} {
+      allow create: if signedIn()
+        && request.resource.data.homeownerId == uid()
+        && request.resource.data.keys().hasOnly([
+          'homeownerId','title','description','location',
+          'serviceType','budget','status','createdAt','updatedAt',
+          'acceptedWorkerId','photoUrl'
+        ])
+        && (!('photoUrl' in request.resource.data)
+            || isSupabasePublicImagesUrl(request.resource.data.photoUrl))
+        && (request.resource.data.status in ['open','assigned','completed','canceled','cancelled'])
+        && (request.resource.data.createdAt is timestamp)
+        && (request.resource.data.updatedAt is timestamp);
+
+      // owner, accepted worker, or anyone (if open) can get
+      allow get: if signedIn() && (
+        resource.data.homeownerId == uid() ||
+        resource.data.acceptedWorkerId == uid() ||
+        resource.data.status == 'open'
+      );
+
+      // let everyone signed-in list (UI needs discovery)
+      allow list: if signedIn();
+
+      // owner or accepted worker can update limited fields; keep Images URL check
+      allow update: if signedIn() && (
+        resource.data.homeownerId == uid() ||
+        resource.data.acceptedWorkerId == uid()
+      )
+      && (!('photoUrl' in request.resource.data)
+          || isSupabasePublicImagesUrl(request.resource.data.photoUrl));
+
+      allow delete: if signedIn() && resource.data.homeownerId == uid();
+    }
+
+    // ---------- REVIEWS ----------
+    match /reviews/{reviewId} {
+      allow read: if true;
+      allow create: if signedIn()
+        && request.resource.data.hoId == uid()
+        && request.resource.data.keys().hasOnly([
+          'id','swId','hoId','rating','comment','createdAt'
+        ])
+        && (request.resource.data.id is string)
+        && (request.resource.data.swId is string)
+        && (request.resource.data.hoId is string)
+        && (request.resource.data.rating is number)
+        && (request.resource.data.rating >= 1 && request.resource.data.rating <= 5)
+        && (!('comment' in request.resource.data) || (
+             request.resource.data.comment is string
+             && request.resource.data.comment.size() <= 2000
+           ))
+        && (request.resource.data.createdAt is timestamp);
+      allow update, delete: if false;
+    }
+
+    // ---------- APPOINTMENTS ----------
+    match /appointments/{apptId} {
+      allow list: if signedIn();
+
+      allow get: if signedIn() && (
+        resource.data.swId == uid() ||
+        resource.data.workerId == uid() ||
+        resource.data.hoId == uid() ||
+        resource.data.homeownerId == uid()
+      );
+
+      // full create
+      allow create: if signedIn()
+        && (
+          request.resource.data.swId == uid() ||
+          request.resource.data.workerId == uid() ||
+          request.resource.data.hoId == uid() ||
+          request.resource.data.homeownerId == uid()
+        )
+        && request.resource.data.keys().hasOnly([
+          'swId','workerId','hoId','homeownerId',
+          'threadId','startAt','endAt',
+          'status','doneBySw','doneByHo','doneBySwAt','doneByHoAt',
+          'address','note',
+          'createdAt','updatedAt'
+        ])
+        && (request.resource.data.startAt is timestamp)
+        && (!('endAt' in request.resource.data) || request.resource.data.endAt is timestamp)
+        && (request.resource.data.status in ['pending','scheduled','done','canceled','cancelled']);
+
+      // limited update
+      allow update: if signedIn() && (
+        resource.data.swId == uid() ||
+        resource.data.workerId == uid() ||
+        resource.data.hoId == uid() ||
+        resource.data.homeownerId == uid()
+      )
+      && request.resource.data.diff(resource.data).changedKeys().hasOnly([
+        'status','doneBySw','doneByHo','doneBySwAt','doneByHoAt','updatedAt',
+        'deleted','deletedAt','deletedBy',
+        'reviewRating','reviewComment','reviewedAt','cancelledByHo'
+      ]);
+
+      allow delete: if false;
+    }
+
+    // ---------- CHATS ----------
+    match /chats/{chatId} {
+      allow list: if signedIn();
+      allow get: if signedIn()
+        && (resource.data.members is list)
+        && (uid() in resource.data.members);
+
+      allow create: if signedIn()
+        && (request.resource.data.members is list)
+        && (uid() in request.resource.data.members)
+        && (request.resource.data.memberInfo is map)
+        && ('createdAt' in request.resource.data);
+
+      allow update: if signedIn()
+        && (resource.data.members is list)
+        && (uid() in resource.data.members)
+        && request.resource.data.members == resource.data.members
+        && request.resource.data.diff(resource.data).changedKeys().hasOnly([
+          'lastMessage','lastAt',
+          'scheduleDate','scheduleAt','scheduleSetBy','scheduleUpdatedAt',
+          'memberInfo','read'
+        ]);
+
+      allow delete: if signedIn()
+        && (resource.data.members is list)
+        && (uid() in resource.data.members);
+
+      match /messages/{msgId} {
+        allow list: if signedIn();
+        allow get: if signedIn()
+          && (get(/databases/$(database)/documents/chats/$(chatId)).data.members is list)
+          && (uid() in get(/databases/$(database)/documents/chats/$(chatId)).data.members);
+        allow create: if signedIn()
+          && (get(/databases/$(database)/documents/chats/$(chatId)).data.members is list)
+          && (uid() in get(/databases/$(database)/documents/chats/$(chatId)).data.members)
+          && request.resource.data.keys().hasOnly(['senderId','text','createdAt','attachments'])
+          && request.resource.data.senderId == uid();
+      }
+    }
+
+    // ---------- TOP-LEVEL MESSAGES ----------
+    match /messages/{msgId} {
+      allow read: if signedIn() && (
+        resource.data.fromId == uid() || resource.data.toId == uid()
+      );
+
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly([
+          'fromId','toId','text','read','createdAt','attachments'
+        ])
+        && request.resource.data.fromId == uid()
+        && (request.resource.data.toId is string)
+        && (request.resource.data.text is string)
+        && (request.resource.data.read is bool)
+        && (request.resource.data.createdAt is timestamp);
+
+      allow update: if signedIn()
+        && resource.data.toId == uid()
+        && request.resource.data.diff(resource.data).changedKeys().hasOnly(['read'])
+        && (request.resource.data.read is bool);
+
+      allow delete: if false;
+    }
+
+    // ---------- SERVICE REQUESTS ----------
+    match /service_requests/{requestId} {
+      allow create: if signedIn()
+        && request.resource.data.homeownerId == uid();
+
+      allow get: if signedIn() && (
+        resource.data.homeownerId == uid() ||
+        (resource.data.workerId is string && resource.data.workerId == uid())
+      );
+
+      allow list: if signedIn();
+
+      allow update: if signedIn() && (
+        resource.data.homeownerId == uid() ||
+        (resource.data.workerId is string && resource.data.workerId == uid())
+      )
+      && request.resource.data.diff(resource.data).changedKeys().hasOnly([
+        'status','scheduledAt','completedAt','workerId','photoUrl','description'
+      ])
+      && (!('photoUrl' in request.resource.data) || isSupabasePublicImagesUrl(request.resource.data.photoUrl))
+      && (!('scheduledAt' in request.resource.data) || request.resource.data.scheduledAt is timestamp || request.resource.data.scheduledAt == null)
+      && (!('completedAt' in request.resource.data) || request.resource.data.completedAt is timestamp || request.resource.data.completedAt == null);
+
+      allow delete: if false;
+    }
+
+    // ---------- JOB PHOTOS ----------
+    match /job_photos/{userId}/{fileName} {
+      allow write: if signedIn() && uid() == userId;
+      allow read: if true;
+    }
+
+    // ---------- GLOBAL ADMIN OVERRIDE (LAST) ----------
+    match /{document=**} {
+      allow read, write: if isAdmin();
+    }
+  }
+}

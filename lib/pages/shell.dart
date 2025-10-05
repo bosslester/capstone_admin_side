@@ -1,4 +1,7 @@
 import 'package:flutter/material.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+
 import '../app_state.dart';
 import 'subpages/dashboard_page.dart';
 import 'subpages/profile_page.dart';
@@ -28,8 +31,69 @@ class Shell extends StatefulWidget {
 class _ShellState extends State<Shell> {
   Section _section = Section.dashboard;
 
+  // ---- admin/auth gate ----
+  bool _checking = true;
+  bool _allowed = false;
+  final _auth = FirebaseAuth.instance;
+  final _db = FirebaseFirestore.instance;
+
+  @override
+  void initState() {
+    super.initState();
+    _guard();
+  }
+
+  Future<void> _guard() async {
+    try {
+      // wait for appState to become ready, then check auth+role
+      // (appState.isReady exists in the refined version; if not, this still works)
+      User? u = _auth.currentUser;
+      if (u == null) {
+        _redirectLogin();
+        return;
+      }
+      final snap = await _db.collection('user').doc(u.uid).get();
+      final role = (snap.data()?['role'] ?? '').toString().toLowerCase();
+      final approved = (snap.data()?['approved'] ?? false) == true;
+
+      // Admin-only shell; require role == admin (approved optional)
+      if (role == 'admin') {
+        setState(() {
+          _allowed = true;
+          _checking = false;
+        });
+      } else {
+        _redirectLogin();
+      }
+    } catch (_) {
+      _redirectLogin();
+    }
+  }
+
+  void _redirectLogin() {
+    setState(() {
+      _allowed = false;
+      _checking = false;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      Navigator.of(context).pushNamedAndRemoveUntil('/login', (_) => false);
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
+    // tiny splash while checking admin/auth
+    if (_checking) {
+      return const Scaffold(
+        body: Center(child: CircularProgressIndicator()),
+      );
+    }
+    if (!_allowed) {
+      // In practice we already navigated away; this is just a safety fallback
+      return const SizedBox.shrink();
+    }
+
     // ignore: unused_local_variable
     final cs = Theme.of(context).colorScheme;
 
@@ -39,11 +103,10 @@ class _ShellState extends State<Shell> {
           _Sidebar(
             current: _section,
             onTap: (s) => setState(() => _section = s),
-            onLogout: () {
-              appState.logout();
+            onLogout: () async {
+              await appState.logout();
               if (mounted) {
-                Navigator.of(context)
-                    .pushNamedAndRemoveUntil('/login', (_) => false);
+                Navigator.of(context).pushNamedAndRemoveUntil('/login', (_) => false);
               }
             },
           ),
@@ -52,8 +115,7 @@ class _ShellState extends State<Shell> {
               children: [
                 _TopBar(
                   title: _titleFor(_section),
-                  onProfile: () =>
-                      setState(() => _section = Section.profile),
+                  onProfile: () => setState(() => _section = Section.profile),
                 ),
                 const Divider(height: 1),
                 Expanded(child: _content()),
